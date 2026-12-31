@@ -866,8 +866,11 @@ class QwenImage21Pipeline(
         if vae_images is not None:
             all_image_latents = []
             for image in vae_images:
-                image = image.to(device=device, dtype=dtype)
-                encoded = image if image.shape[1] == self.latent_channels else self._encode_vae_image(image, generator)
+                if image.shape[1] == self.latent_channels:
+                    encoded = image.to(device=device, dtype=dtype)
+                else:
+                    image = image.to(device=device, dtype=self.vae.dtype)
+                    encoded = self._encode_vae_image(image, generator).to(dtype=dtype)
                 if batch_size > encoded.shape[0]:
                     if batch_size % encoded.shape[0] != 0:
                         raise ValueError(

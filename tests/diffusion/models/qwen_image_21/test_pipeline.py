@@ -35,6 +35,26 @@ def _toy_pipeline() -> QwenImage21Pipeline:
 # ---------------------------------------------------------------------------
 
 
+def test_prepare_latents_uses_vae_dtype_for_pixels_only(monkeypatch):
+    pipeline = _toy_pipeline()
+    pipeline.vae = SimpleNamespace(dtype=torch.float32)
+    pixels = torch.full((1, 3, 1, 2, 2), 1.001)
+    latent = torch.ones(1, 4, 1, 2, 2)
+
+    def encode(image, generator):
+        torch.testing.assert_close(image, pixels, atol=0, rtol=0)
+        return latent * 2
+
+    monkeypatch.setattr(pipeline, "_encode_vae_image", encode)
+    _, packed = pipeline.prepare_latents(
+        [pixels, latent], 1, 4, 32, 32, torch.bfloat16, torch.device("cpu"), None, latents=latent
+    )
+    assert packed.dtype == torch.bfloat16
+    encoded_tokens, latent_tokens = packed.chunk(2, dim=1)
+    torch.testing.assert_close(encoded_tokens, torch.full_like(encoded_tokens, 2))
+    torch.testing.assert_close(latent_tokens, torch.ones_like(latent_tokens))
+
+
 def test_prepare_latents_duplicates_condition_latents_request_major():
     """batch=2 prompts x n=2 outputs must order condition latents A,A,B,B.
 
