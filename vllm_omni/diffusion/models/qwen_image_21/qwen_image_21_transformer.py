@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import copy
 import math
+import os
 import weakref
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
@@ -35,8 +36,11 @@ from vllm_omni.diffusion.distributed.sp_plan import (
 )
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
 from vllm_omni.diffusion.layers.exact_bf16_pointwise import eligible as pointwise_eligible
-from vllm_omni.diffusion.layers.exact_bf16_pointwise import residual, rotary, silu_mul
+from vllm_omni.diffusion.layers.exact_bf16_pointwise import rotary
 from vllm_omni.diffusion.layers.exact_bf16_qk_norm_rope import qk_rotary
+from vllm_omni.diffusion.layers.layernorm_scale import layernorm_scale
+from vllm_omni.diffusion.layers.qk_norm_rope_pack import qk_rope_pack
+from vllm_omni.diffusion.layers.silu_residual_fusion import residual, silu_mul
 from vllm_omni.diffusion.models.qwen_image_21.decode_graph import QwenImage21DecodeGraphManager
 from vllm_omni.diffusion.models.qwen_image_21.npu_attention import QwenImage21SDPAImpl
 from vllm_omni.diffusion.offloader.config import OffloadStrategy, resolve_offload_strategy
@@ -45,6 +49,9 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
 logger = init_logger(__name__)
+
+_QK_ROPE_PACK = torch.version.hip is not None and os.environ.get("QWEN_IMAGE21_QK_ROPE_PACK") == "1"
+_FUSED_LAYERNORM_SCALE = torch.version.hip is not None and os.environ.get("QWEN_IMAGE21_FUSED_LAYERNORM_SCALE") == "1"
 
 
 class QwenImage21KVCache(list[dict[str, dict[str, torch.Tensor]]]):
@@ -617,16 +624,44 @@ class QwenImage21Attention(nn.Module):
         key = key.unflatten(-1, (self.num_kv_heads, self.head_dim))
         value = value.unflatten(-1, (self.num_kv_heads, self.head_dim))
 
-        fused_qk = None
-        if self.norm_q.bias is None and self.norm_k.bias is None and self.norm_q.eps == self.norm_k.eps:
-            fused_qk = qk_rotary(query, key, self.norm_q.weight, self.norm_k.weight, freqs, self.norm_q.eps)
-        if fused_qk is not None:
-            query, key = fused_qk
+        packed_qkv = None
+        if (
+            _QK_ROPE_PACK
+            and kv_cache is not None
+            and cache_write_len is None
+            and sp_prefix_len == 0
+            and not sp_decode
+            and self.prefix_kv_cache_dtype is None
+            and self.norm_q.bias is None
+            and self.norm_k.bias is None
+            and self.norm_q.eps == self.norm_k.eps
+        ):
+            cached = kv_cache.get(cache_branch, {})
+            if "key" in cached and "value" in cached:
+                packed_qkv = qk_rope_pack(
+                    query,
+                    key,
+                    value,
+                    self.norm_q.weight,
+                    self.norm_k.weight,
+                    freqs,
+                    cached["key"],
+                    cached["value"],
+                    self.norm_q.eps,
+                )
+        if packed_qkv is not None:
+            query, key, value = packed_qkv
         else:
-            query = self.norm_q(query).to(value.dtype)
-            key = self.norm_k(key).to(value.dtype)
-            query = self._apply_rotary_emb(query, freqs)
-            key = self._apply_rotary_emb(key, freqs)
+            fused_qk = None
+            if self.norm_q.bias is None and self.norm_k.bias is None and self.norm_q.eps == self.norm_k.eps:
+                fused_qk = qk_rotary(query, key, self.norm_q.weight, self.norm_k.weight, freqs, self.norm_q.eps)
+            if fused_qk is not None:
+                query, key = fused_qk
+            else:
+                query = self.norm_q(query).to(value.dtype)
+                key = self.norm_k(key).to(value.dtype)
+                query = self._apply_rotary_emb(query, freqs)
+                key = self._apply_rotary_emb(key, freqs)
 
         cached_key = cached_value = None
         if kv_cache is not None:
@@ -686,8 +721,9 @@ class QwenImage21Attention(nn.Module):
                 attn_output = self.attn(query, key, value, metadata)
             else:
                 # Decode: the block-causal mask degenerates to full attention for target rows.
-                key = torch.cat([cached_key, key], dim=1)
-                value = torch.cat([cached_value, value], dim=1)
+                if packed_qkv is None:
+                    key = torch.cat([cached_key, key], dim=1)
+                    value = torch.cat([cached_value, value], dim=1)
                 attn_output = self.attn(query, key, value, metadata)
         else:
             attn_output = self.attn(query, key, value, metadata)
@@ -764,7 +800,11 @@ class QwenImage21TransformerBlock(nn.Module):
             img_gate1 = img_gate1.tanh()
         else:
             scale1, img_gate1, scale2, img_gate2 = prepared_modulation
-            img_modulated = self.img_norm1(hidden_states) * scale1
+            img_modulated = (
+                layernorm_scale(hidden_states, scale1, self.img_norm1.eps)
+                if _FUSED_LAYERNORM_SCALE
+                else self.img_norm1(hidden_states) * scale1
+            )
         attn_output = self.attn(
             img_modulated,
             freqs,
@@ -794,16 +834,28 @@ class QwenImage21TransformerBlock(nn.Module):
         else:
             hidden_states = residual(hidden_states, attn_output, img_gate1, _validated=_pointwise_validated)
 
+        mlp_scale = None
         if prepared_modulation is None:
             img_modulated2, img_gate2 = self._modulate(self.img_norm2(hidden_states), mod2, target_token_mask)
             img_gate2 = img_gate2.tanh()
+        elif _FUSED_LAYERNORM_SCALE:
+            img_modulated2 = layernorm_scale(hidden_states, scale2, self.img_norm2.eps)
         else:
-            img_modulated2 = self.img_norm2(hidden_states) * scale2
-        mlp_output = (
-            self.img_mlp(img_modulated2, _pointwise_validated=True)
-            if _pointwise_validated
-            else self.img_mlp(img_modulated2)
-        )
+            img_modulated2 = self.img_norm2(hidden_states)
+            if (
+                getattr(self.img_mlp, "_share_hygon_input", False)
+                and scale2.shape == img_modulated2.shape
+                and scale2.dtype == img_modulated2.dtype
+            ):
+                mlp_scale = scale2
+            else:
+                img_modulated2 = img_modulated2 * scale2
+        if mlp_scale is not None:
+            mlp_output = self.img_mlp(img_modulated2, modulation_scale=mlp_scale)
+        elif _pointwise_validated:
+            mlp_output = self.img_mlp(img_modulated2, _pointwise_validated=True)
+        else:
+            mlp_output = self.img_mlp(img_modulated2)
         if use_inplace_residual:
             mlp_output.mul_(img_gate2).add_(hidden_states)
             hidden_states = mlp_output
